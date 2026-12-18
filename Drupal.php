@@ -20,7 +20,9 @@ use estuaries\ModulesInterface;
  * its rout_ methods and page-building helpers removed: a connector has
  * none of either.
  *
- * probe() is not here yet — Task 2 adds it, on core's side of this change.
+ * probe() (core 2.113.0) is called static (config.php's 'probe_static' =>
+ * true), so Admin -> Integrations' connection test never builds a Drupal
+ * module instance just to ask it a question.
  */
 class Drupal extends Modules implements ModulesInterface
 {
@@ -56,5 +58,20 @@ class Drupal extends Modules implements ModulesInterface
     public function form_prep(array $vars_array)
     {
         return $vars_array;
+    }
+
+    /** Admin → Integrations' connection test: [true|false|null, sentence]; null = not set up yet. */
+    public static function probe(Core $core, array $entry = []): array
+    {
+        $api = DrupalAPI::for_core($core);
+        if ($api->site() === '') {
+            return [null, 'No site address yet'];
+        }
+
+        $result = $api->test();
+
+        return $result === 'connected'
+            ? [true, 'Connected to ' . $api->site() . '.']
+            : [false, $result];
     }
 }
