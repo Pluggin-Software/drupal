@@ -1,0 +1,10 @@
+{
+    "name": "Drupal",
+    "type": "integration",
+    "title": "Drupal",
+    "description": "Read and manage accounts on a Drupal site through its JSON:API: the connection other modules use.",
+    "author": "Kevin Bruce",
+    "version": "1.0.0",
+    "core": "2.112.0",
+    "requires": []
+}
