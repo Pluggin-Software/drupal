@@ -13,13 +13,11 @@ use InvalidArgumentException;
  * find, create, block, unblock, set or remove roles, and read taxonomy
  * terms.
  *
- * Moved here from core (web/core/classes/DrupalClient.php, built 9/26/25)
- * in 1.0.0, the Drupal connector package: a connector more than one module
- * can use, added from the store rather than living in core. StaffWorkflow
- * is its first user, and keeps its own Sea Grant specifics — the
- * mdsg_departments vocabulary, field_department/field_mdsg_team
- * relationships, the CAS username route — out of this generic class: this
- * class only composes what the caller gives it
+ * Moved here from core (web/core/classes/DrupalClient.php) in 1.0.0, the
+ * Drupal connector package: a connector more than one module can use, added
+ * from the store rather than living in core. Anything one site's own —
+ * fields, vocabularies, custom routes — stays out of this generic class:
+ * it only composes what the caller gives it
  * (createAccount($attributes, $relationships, $roles)) and hands back
  * whatever JSON:API included ($listUsers()'s raw `relationships`), so a
  * caller with site-specific fields can read and write them without this
@@ -85,6 +83,12 @@ final class DrupalAPI
     public function site(): string
     {
         return $this->site;
+    }
+
+    /** Whether the site address, username and password have all been entered. */
+    public function is_configured(): bool
+    {
+        return $this->site !== '' && $this->username !== '' && $this->password !== '';
     }
 
     /**
@@ -403,7 +407,7 @@ final class DrupalAPI
                 break;
             }
 
-            if (!str_starts_with($next, $this->site)) {
+            if (!str_starts_with($next, $this->site . '/')) {
                 $out['error'] = 'Drupal pointed the next page at ' . $next
                     . ', which is not this site — stopped there rather than follow it.';
                 return $out;
@@ -847,7 +851,6 @@ final class DrupalAPI
         $status   = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $redirect = (string) curl_getinfo($ch, CURLINFO_REDIRECT_URL);
         $error    = curl_error($ch);
-        curl_close($ch);
 
         return ['status' => $resp === false ? 0 : $status, 'body' => (string) $resp, 'redirect' => $redirect, 'error' => $error];
     }

@@ -61,6 +61,23 @@ final class DrupalAPITest extends TestCase
         self::assertContains('Accept: application/vnd.api+json', $this->calls[0]['headers']);
     }
 
+    /**
+     * A caller with a non-JSON:API route (StaffWorkflow's CAS username PATCH
+     * is a plain REST endpoint, not a JSON:API resource) passes its own
+     * $accept, which must replace JSON:API's media type in both the Accept
+     * and Content-Type headers, not merely add to it.
+     */
+    public function testRequestSendsTheGivenAcceptInsteadOfJsonApis(): void
+    {
+        $api = $this->api([['status' => 200, 'body' => '{}']]);
+
+        $api->request('PATCH', '/api/cas/username/42', ['cas_username' => 'jdoe'], 'application/json');
+
+        self::assertContains('Accept: application/json', $this->calls[0]['headers']);
+        self::assertContains('Content-Type: application/json', $this->calls[0]['headers']);
+        self::assertNotContains('Accept: application/vnd.api+json', $this->calls[0]['headers']);
+    }
+
     public function testARedirectNamesTheNewAddressAndIsNotFollowed(): void
     {
         $api = $this->api([['status' => 301, 'redirect' => 'https://www.example.org/jsonapi']], 'https://example.org');
@@ -264,6 +281,52 @@ final class DrupalAPITest extends TestCase
         self::assertNull($user['roles']);
     }
 
+    /**
+     * Drupal refuses to filter on `mail` unless the API account can read
+     * other people's email addresses. That is reported, but only if the
+     * username filter ALSO turns up nothing — it should not stop the
+     * fallback from finding the account.
+     */
+    public function testFindUserFallsBackToUsernameWhenTheMailFilterIsRefused(): void
+    {
+        $api = $this->api([
+            ['status' => 403, 'body' => json_encode(['errors' => [[
+                'title'  => 'Forbidden',
+                'detail' => 'The current user is not authorized to filter by mail on this resource.',
+            ]]])],
+            ['status' => 200, 'body' => json_encode(['data' => [[
+                'type'       => 'user--user',
+                'id'         => 'uuid-1',
+                'attributes' => ['drupal_internal__uid' => 7, 'name' => 'jdoe', 'mail' => 'jdoe@example.org', 'status' => true],
+                'relationships' => ['roles' => ['data' => []]],
+            ]]])],
+        ]);
+
+        $user = $api->findUser('jdoe');
+
+        self::assertSame('jdoe', $user['name']);
+        self::assertCount(2, $this->calls);
+    }
+
+    public function testFindUserThrowsTheFilterRefusalWhenNothingMatchesAtAll(): void
+    {
+        $api = $this->api([
+            ['status' => 403, 'body' => json_encode(['errors' => [[
+                'title'  => 'Forbidden',
+                'detail' => 'The current user is not authorized to filter by mail on this resource.',
+            ]]])],
+            ['status' => 200, 'body' => json_encode(['data' => []])],
+        ]);
+
+        try {
+            $api->findUser('jdoe@example.org');
+            self::fail('expected a DrupalError');
+        } catch (DrupalError $e) {
+            self::assertStringContainsString('not authorized to filter', $e->getMessage());
+            self::assertStringContainsString('Administer users', $e->getMessage());
+        }
+    }
+
     /* ── listUsers() ─────────────────────────────────────────────────── */
 
     public function testListUsersFollowsANextLinkOnlyOnThisSite(): void
@@ -297,6 +360,58 @@ final class DrupalAPITest extends TestCase
         self::assertArrayHasKey('bob', $result['accounts']);
         self::assertArrayHasKey('relationships', $result['accounts']['alice']);
         self::assertArrayHasKey('relationships', $result['accounts']['bob']);
+    }
+
+    /**
+     * Final review (2026-12-18): a bare prefix match (str_starts_with($next,
+     * $this->site)) let a look-alike host through —
+     * https://www.example.org.evil.com/… starts with https://www.example.org
+     * too. The next link must start with this site's own address PLUS a
+     * slash, which a different host sharing the same prefix never does.
+     */
+    public function testListUsersRefusesALookAlikeHostOnTheNextLink(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode([
+                'data' => [[
+                    'type'          => 'user--user',
+                    'id'            => 'uuid-1',
+                    'attributes'    => ['drupal_internal__uid' => 1, 'name' => 'alice', 'mail' => 'alice@example.org', 'status' => true],
+                    'relationships' => ['roles' => ['data' => []]],
+                ]],
+                'links' => ['next' => ['href' => 'https://www.example.org.evil.com/jsonapi/user/user?page[offset]=50']],
+            ])],
+        ]);
+
+        $result = $api->listUsers();
+
+        self::assertCount(1, $this->calls, 'the look-alike host must never be fetched');
+        self::assertFalse($result['complete']);
+        self::assertStringContainsString('which is not this site', $result['error']);
+    }
+
+    public function testListUsersStopsAtMaxPagesAndReportsIncomplete(): void
+    {
+        $page = static fn(int $n): array => [
+            'status' => 200,
+            'body'   => json_encode([
+                'data' => [[
+                    'type'          => 'user--user',
+                    'id'            => "uuid-{$n}",
+                    'attributes'    => ['drupal_internal__uid' => $n, 'name' => "user{$n}", 'mail' => "user{$n}@example.org", 'status' => true],
+                    'relationships' => ['roles' => ['data' => []]],
+                ]],
+                'links' => ['next' => ['href' => 'https://www.example.org/jsonapi/user/user?page[offset]=' . ($n * 50)]],
+            ]),
+        ];
+
+        $api = $this->api([$page(1), $page(2), $page(3)]);
+
+        $result = $api->listUsers(50, 3);
+
+        self::assertCount(3, $this->calls, 'the runaway cursor must stop at max_pages');
+        self::assertFalse($result['complete']);
+        self::assertStringContainsString('Stopped after 3 pages', $result['error']);
     }
 
     /** Kevin 2026-12-18 (Task 1 review): same null meanings as findUser(). */

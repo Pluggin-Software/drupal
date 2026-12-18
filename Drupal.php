@@ -11,10 +11,9 @@ use estuaries\ModulesInterface;
  * Drupal: a connector (core 2.113.0, module.json "type": "integration") — a
  * client class (DrupalAPI) and its declaration (config.php), nothing a
  * person can open. No pages, no admin screen, no widget: it is added from
- * the store (Add Module -> kind=integration) and managed from Admin ->
- * Integrations, where its "base_url", "username" and "password" are
- * entered. StaffWorkflow is its first user
- * (docs/architecture/integrations.md).
+ * Admin → Integrations → Add an integration (core 2.111.0) and managed
+ * from Admin → Integrations, where its "base_url", "username" and
+ * "password" are entered (docs/architecture/integrations.md).
  *
  * The signatures below are copied from web/modules/_moduletemplate, with
  * its rout_ methods and page-building helpers removed: a connector has
@@ -63,15 +62,26 @@ class Drupal extends Modules implements ModulesInterface
     /** Admin → Integrations' connection test: [true|false|null, sentence]; null = not set up yet. */
     public static function probe(Core $core, array $entry = []): array
     {
-        $api = DrupalAPI::for_core($core);
-        if ($api->site() === '') {
-            return [null, 'No site address yet'];
+        return self::probe_with(DrupalAPI::for_core($core));
+    }
+
+    /**
+     * probe()'s logic, seamed on an already-built DrupalAPI so a test can
+     * hand it one over a fake transport instead of going through
+     * DrupalAPI::for_core()'s real (network) one.
+     *
+     * @return array{0:bool|null, 1:string}
+     */
+    public static function probe_with(DrupalAPI $api): array
+    {
+        if (!$api->is_configured()) {
+            return [null, 'Not set up yet: the site address, API username and password are all needed.'];
         }
 
         $result = $api->test();
 
         return $result === 'connected'
             ? [true, 'Connected to ' . $api->site() . '.']
-            : [false, $result];
+            : [false, 'Drupal responded: ' . $result];
     }
 }
