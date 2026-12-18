@@ -127,7 +127,8 @@ final class DrupalAPI
 
         if ($status === 404 && str_starts_with($path, '/jsonapi')) {
             throw new DrupalError(
-                'Drupal JSON:API is not available at ' . $this->site . '/jsonapi — enable the core "jsonapi" module.'
+                'Drupal JSON:API is not available at ' . $this->site . '/jsonapi — enable the core "jsonapi" module.',
+                404
             );
         }
 
@@ -236,7 +237,7 @@ final class DrupalAPI
      * it is unique in Drupal. Username second, for accounts whose mail
      * differs.
      *
-     * @return array|null ['uid'=>int,'uuid'=>string,'name'=>string,'mail'=>string,'status'=>bool,'roles'=>string[]]
+     * @return array|null ['uid'=>int,'uuid'=>string,'name'=>string,'mail'=>string,'status'=>?bool,'roles'=>?string[]]
      */
     public function findUser(string $email_or_username): ?array
     {
@@ -275,14 +276,23 @@ final class DrupalAPI
             }
 
             //Map the included role resources back to machine names.
-            //'authenticated' is stripped: every account has it, so carrying
-            //it would say nothing.
-            $roles = [];
-            foreach ($res['included'] ?? [] as $inc) {
-                if (($inc['type'] ?? '') === 'user_role--user_role') {
-                    $name = $inc['attributes']['drupal_internal__id'] ?? null;
-                    if ($name && $name !== 'authenticated') {
-                        $roles[] = $name;
+            //
+            //null, not [], when the roles relationship is absent. Drupal
+            //omits fields the caller may not read, and an unreadable role
+            //list is not an empty one — treating it as empty would let a
+            //"remove role" diff wipe every role the person has.
+            $roles = null;
+
+            if (isset($row['relationships']['roles'])) {
+                $roles = [];
+                //'authenticated' is stripped: every account has it, so
+                //carrying it would say nothing.
+                foreach ($res['included'] ?? [] as $inc) {
+                    if (($inc['type'] ?? '') === 'user_role--user_role') {
+                        $name = $inc['attributes']['drupal_internal__id'] ?? null;
+                        if ($name && $name !== 'authenticated') {
+                            $roles[] = $name;
+                        }
                     }
                 }
             }
@@ -294,7 +304,10 @@ final class DrupalAPI
                 'uuid'   => (string) ($row['id'] ?? ''),
                 'name'   => (string) ($attrs['name'] ?? ''),
                 'mail'   => (string) ($attrs['mail'] ?? ''),
-                'status' => (bool) ($attrs['status'] ?? false),
+                //null when Drupal did not return it — "cannot tell" is not
+                //the same as "blocked". Defaulting absent to false once
+                //reported a live admin account as blocked.
+                'status' => array_key_exists('status', $attrs) ? (bool) $attrs['status'] : null,
                 'roles'  => $roles,
             ];
         }
@@ -343,6 +356,11 @@ final class DrupalAPI
      * pointing elsewhere is not a page of our users — following it would
      * send the API credentials with it. That case stops the sweep and
      * reports it as incomplete rather than silently truncating.
+     *
+     * `status` and `roles` carry the same null meanings as findUser(): null
+     * when Drupal did not disclose them, never defaulted to false/[] —
+     * "cannot tell" is not "blocked", and an unreadable role list is not an
+     * empty one.
      *
      * @param int $limit     accounts per request
      * @param int $max_pages hard stop, so a runaway cursor cannot loop forever
@@ -452,14 +470,21 @@ final class DrupalAPI
                 continue;
             }
 
-            $roles = [];
-            foreach ($row['relationships']['roles']['data'] ?? [] as $ref) {
-                $machine = $role_names[(string) ($ref['id'] ?? '')] ?? '';
-                //'authenticated' is stripped for the same reason the single
-                //lookup strips it: every account has it, so carrying it
-                //would say nothing.
-                if ($machine !== '' && $machine !== 'authenticated') {
-                    $roles[] = $machine;
+            //null, not [], when the relationship is absent — the same rule
+            //as the single lookup. An unreadable role list is not an empty
+            //one, and the caller has a separate answer for "cannot tell".
+            $roles = null;
+
+            if (isset($row['relationships']['roles'])) {
+                $roles = [];
+                foreach ($row['relationships']['roles']['data'] ?? [] as $ref) {
+                    $machine = $role_names[(string) ($ref['id'] ?? '')] ?? '';
+                    //'authenticated' is stripped for the same reason the single
+                    //lookup strips it: every account has it, so carrying it
+                    //would say nothing.
+                    if ($machine !== '' && $machine !== 'authenticated') {
+                        $roles[] = $machine;
+                    }
                 }
             }
 
@@ -468,7 +493,10 @@ final class DrupalAPI
                 'uuid'          => (string) ($row['id'] ?? ''),
                 'name'          => $name,
                 'mail'          => (string) ($attrs['mail'] ?? ''),
-                'status'        => (bool) ($attrs['status'] ?? false),
+                //null when Drupal did not return it — "cannot tell" is not
+                //the same as "blocked". Defaulting absent to false once
+                //reported a live admin account as blocked.
+                'status'        => array_key_exists('status', $attrs) ? (bool) $attrs['status'] : null,
                 'roles'         => $roles,
                 //Raw, so a caller with site-specific fields (a taxonomy
                 //relationship this class does not know the name of) can
@@ -587,11 +615,19 @@ final class DrupalAPI
     /**
      * The roles currently on an account, found by its JSON:API UUID.
      *
-     * @return string[]
+     * null, not [], when the roles relationship is absent — the same rule
+     * as findUser()/listUsers(): an unreadable role list is not an empty
+     * one.
+     *
+     * @return string[]|null
      */
-    public function getRoles(string $uuid): array
+    public function getRoles(string $uuid): ?array
     {
         $res = $this->request('GET', '/jsonapi/user/user/' . rawurlencode($uuid) . '?include=roles');
+
+        if (!isset($res['data']['relationships']['roles'])) {
+            return null;
+        }
 
         $roles = [];
 
@@ -646,6 +682,16 @@ final class DrupalAPI
             throw new DrupalError('No Drupal account found for: ' . $email_or_username);
         }
 
+        //Refuse rather than guess. Setting roles replaces the whole list,
+        //so working from a role set we were not allowed to read could strip
+        //everything the person has.
+        if ($user['roles'] === null) {
+            throw new DrupalError(
+                'Cannot add roles for ' . $email_or_username . ': Drupal did not disclose the current roles. '
+                . 'The API account needs "Administer users" and "Administer permissions", and basic_auth must be enabled.'
+            );
+        }
+
         return $this->setRoles($user['uuid'], array_merge($user['roles'], $roles));
     }
 
@@ -656,6 +702,16 @@ final class DrupalAPI
 
         if (!$user) {
             throw new DrupalError('No Drupal account found for: ' . $email_or_username);
+        }
+
+        //Refuse rather than guess. Setting roles replaces the whole list,
+        //so working from a role set we were not allowed to read could strip
+        //everything the person has.
+        if ($user['roles'] === null) {
+            throw new DrupalError(
+                'Cannot remove roles for ' . $email_or_username . ': Drupal did not disclose the current roles. '
+                . 'The API account needs "Administer users" and "Administer permissions", and basic_auth must be enabled.'
+            );
         }
 
         return $this->setRoles($user['uuid'], array_values(array_diff($user['roles'], $roles)));

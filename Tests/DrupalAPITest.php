@@ -100,6 +100,7 @@ final class DrupalAPITest extends TestCase
             self::fail('expected a DrupalError');
         } catch (DrupalError $e) {
             self::assertStringContainsString('enable the core "jsonapi" module', $e->getMessage());
+            self::assertSame(404, $e->getCode());
         }
     }
 
@@ -177,6 +178,7 @@ final class DrupalAPITest extends TestCase
                         'mail'                 => 'jdoe@example.org',
                         'status'               => true,
                     ],
+                    'relationships' => ['roles' => ['data' => [['id' => 'role-uuid']]]],
                 ]],
                 'included' => [[
                     'type'       => 'user_role--user_role',
@@ -199,6 +201,67 @@ final class DrupalAPITest extends TestCase
 
         self::assertStringContainsString('filter[mail]=', $this->calls[0]['url']);
         self::assertStringContainsString('filter[name]=', $this->calls[1]['url']);
+    }
+
+    /**
+     * Kevin 2026-12-18 (Task 1 review): "cannot tell" is not "blocked" —
+     * an absent `status` attribute must read as null, never default to
+     * false, which once reported a live admin account as blocked.
+     */
+    public function testFindUserStatusIsNullWhenDrupalDidNotDiscloseIt(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode(['data' => []])],
+            ['status' => 200, 'body' => json_encode([
+                'data' => [[
+                    'type'       => 'user--user',
+                    'id'         => 'uuid-1',
+                    'attributes' => [
+                        'drupal_internal__uid' => 7,
+                        'name'                 => 'jdoe',
+                        'mail'                 => 'jdoe@example.org',
+                        // no 'status': Drupal withheld it.
+                    ],
+                    'relationships' => ['roles' => ['data' => []]],
+                ]],
+            ])],
+        ]);
+
+        $user = $api->findUser('jdoe@example.org');
+
+        self::assertNull($user['status']);
+        self::assertSame([], $user['roles']);
+    }
+
+    /**
+     * Kevin 2026-12-18 (Task 1 review): an unreadable role list is not an
+     * empty one — the roles relationship simply being absent must read as
+     * null, never [], so a caller's "remove role" diff cannot wipe
+     * everything the person has by mistake.
+     */
+    public function testFindUserRolesAreNullWhenTheRelationshipIsAbsent(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode(['data' => []])],
+            ['status' => 200, 'body' => json_encode([
+                'data' => [[
+                    'type'       => 'user--user',
+                    'id'         => 'uuid-1',
+                    'attributes' => [
+                        'drupal_internal__uid' => 7,
+                        'name'                 => 'jdoe',
+                        'mail'                 => 'jdoe@example.org',
+                        'status'               => true,
+                    ],
+                    // no 'relationships' key: roles were not disclosed.
+                ]],
+            ])],
+        ]);
+
+        $user = $api->findUser('jdoe@example.org');
+
+        self::assertTrue($user['status']);
+        self::assertNull($user['roles']);
     }
 
     /* ── listUsers() ─────────────────────────────────────────────────── */
@@ -236,6 +299,26 @@ final class DrupalAPITest extends TestCase
         self::assertArrayHasKey('relationships', $result['accounts']['bob']);
     }
 
+    /** Kevin 2026-12-18 (Task 1 review): same null meanings as findUser(). */
+    public function testListUsersStatusAndRolesAreNullWhenUndisclosed(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode([
+                'data' => [[
+                    'type'       => 'user--user',
+                    'id'         => 'uuid-1',
+                    'attributes' => ['drupal_internal__uid' => 1, 'name' => 'alice', 'mail' => 'alice@example.org'],
+                    // no 'status' attribute, no 'relationships' key.
+                ]],
+            ])],
+        ]);
+
+        $result = $api->listUsers();
+
+        self::assertNull($result['accounts']['alice']['status']);
+        self::assertNull($result['accounts']['alice']['roles']);
+    }
+
     /* ── roles ───────────────────────────────────────────────────────── */
 
     public function testSetRolesPatchesTheRelationship(): void
@@ -255,6 +338,93 @@ final class DrupalAPITest extends TestCase
         self::assertSame('PATCH', $this->calls[1]['method']);
         self::assertSame('https://www.example.org/jsonapi/user/user/u1', $this->calls[1]['url']);
         self::assertStringContainsString('user_role--user_role', (string) $this->calls[1]['body']);
+    }
+
+    public function testGetRolesIsNullWhenTheRelationshipIsAbsent(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode(['data' => [
+                'type'       => 'user--user',
+                'id'         => 'u1',
+                'attributes' => ['name' => 'alice'],
+                // no 'relationships' key: roles were not disclosed.
+            ]])],
+        ]);
+
+        self::assertNull($api->getRoles('u1'));
+    }
+
+    public function testGetRolesIsAListWhenDisclosed(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode([
+                'data' => [
+                    'type'          => 'user--user',
+                    'id'            => 'u1',
+                    'attributes'    => ['name' => 'alice'],
+                    'relationships' => ['roles' => ['data' => [['id' => 'role-uuid']]]],
+                ],
+                'included' => [[
+                    'type'       => 'user_role--user_role',
+                    'id'         => 'role-uuid',
+                    'attributes' => ['drupal_internal__id' => 'editor'],
+                ]],
+            ])],
+        ]);
+
+        self::assertSame(['editor'], $api->getRoles('u1'));
+    }
+
+    /**
+     * Kevin 2026-12-18 (Task 1 review): setting roles replaces the whole
+     * relationship, so working from a role set we were not allowed to read
+     * could strip everything the person has — addRoles()/removeRoles()
+     * must refuse rather than guess, and write nothing.
+     */
+    public function testAddRolesRefusesWhenRolesAreUndisclosed(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode(['data' => []])],
+            ['status' => 200, 'body' => json_encode(['data' => [[
+                'type'       => 'user--user',
+                'id'         => 'uuid-1',
+                'attributes' => ['drupal_internal__uid' => 1, 'name' => 'alice', 'mail' => 'alice@example.org', 'status' => true],
+                // no 'relationships' key: roles were not disclosed.
+            ]]])],
+        ]);
+
+        try {
+            $api->addRoles('alice', ['editor']);
+            self::fail('expected a DrupalError');
+        } catch (DrupalError $e) {
+            self::assertStringContainsString('did not disclose the current roles', $e->getMessage());
+        }
+
+        //Only the two findUser lookups (mail, then name) — no PATCH was sent.
+        self::assertCount(2, $this->calls);
+    }
+
+    public function testRemoveRolesRefusesWhenRolesAreUndisclosed(): void
+    {
+        $api = $this->api([
+            ['status' => 200, 'body' => json_encode(['data' => []])],
+            ['status' => 200, 'body' => json_encode(['data' => [[
+                'type'       => 'user--user',
+                'id'         => 'uuid-1',
+                'attributes' => ['drupal_internal__uid' => 1, 'name' => 'alice', 'mail' => 'alice@example.org', 'status' => true],
+                // no 'relationships' key: roles were not disclosed.
+            ]]])],
+        ]);
+
+        try {
+            $api->removeRoles('alice', ['editor']);
+            self::fail('expected a DrupalError');
+        } catch (DrupalError $e) {
+            self::assertStringContainsString('did not disclose the current roles', $e->getMessage());
+        }
+
+        //Only the two findUser lookups (mail, then name) — no PATCH was sent.
+        self::assertCount(2, $this->calls);
     }
 
     /* ── block / unblock ─────────────────────────────────────────────── */
